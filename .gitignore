@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.DS_Store
+
+# Auth state files contain live cookies — never commit
+backend/auth/*.json
+!backend/auth/.gitkeep
+
+# Local artifacts
+/tmp/fixgif/
+*.webm
+*.mp4
+*.gif

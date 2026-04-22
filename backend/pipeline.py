@@ -1,0 +1,169 @@
+"""Pipeline orchestrator.
+
+Day 1: stage 1 (diagnose) and stage 2 (route) are real.
+Day 2: stage 3 (browser setup) is real — Playwright launches, loads auth,
+       and runs the scenario's setup_steps.
+Day 3: stage 4 (fix loop) is real — the fix agent drives the page.
+Day 4: stage 5 (render) is real — stitches fix screenshots into GIF / MP4.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Dict
+
+from backend.agents.diagnose import diagnose
+from backend.agents.fix import fix
+from backend.browser.session import BrowserSession
+from backend.render.gif import render
+from backend.config import (
+    BROWSER_HEADLESS,
+    BROWSER_SLOW_MO,
+    BROWSER_VIEWPORT_H,
+    BROWSER_VIEWPORT_W,
+    job_dir,
+)
+from backend.models import Job, JobProgress, JobResult, JobStatus
+from backend.scenarios.registry import SCENARIOS
+
+logger = logging.getLogger(__name__)
+
+
+# In-memory job store. Single-process only; fine for hackathon.
+_JOBS: Dict[str, Job] = {}
+
+# Keep browser sessions alive so the Day 3 fix agent can drive the same page.
+_SESSIONS: Dict[str, BrowserSession] = {}
+
+
+def _set(job_id: str, *, status: JobStatus, percent: int, message: str = "") -> None:
+    job = _JOBS[job_id]
+    job.status = status
+    job.progress.stage = status
+    job.progress.percent = percent
+    job.progress.message = message
+    logger.info("[%s] %s (%d%%) %s", job_id, status.value, percent, message)
+
+
+def create_job(job_id: str) -> Job:
+    job = Job(job_id=job_id)
+    _JOBS[job_id] = job
+    return job
+
+
+def get_status(job_id: str) -> dict:
+    job = _JOBS.get(job_id)
+    if not job:
+        return {"job_id": job_id, "status": "unknown", "error": "no such job"}
+    return job.model_dump()
+
+
+def get_session(job_id: str) -> BrowserSession | None:
+    """Retrieve the live BrowserSession for a job (used by the Day 3 fix agent)."""
+    return _SESSIONS.get(job_id)
+
+
+async def run_pipeline(job_id: str, screenshot_path: str, problem: str) -> None:
+    """Background task — runs the full pipeline end-to-end."""
+    if job_id not in _JOBS:
+        create_job(job_id)
+
+    session: BrowserSession | None = None
+
+    try:
+        # --- Stage 1: diagnose (REAL — Day 1) ---
+        _set(job_id, status=JobStatus.DIAGNOSING, percent=10, message="Looking at the screenshot…")
+        diagnosis = await diagnose(screenshot_path, problem)
+        _JOBS[job_id].result.diagnosis = diagnosis
+        logger.info("[%s] diagnosis: %s", job_id, diagnosis.model_dump())
+
+        # --- Stage 2: route to canonical scenario (REAL — Day 1) ---
+        _set(job_id, status=JobStatus.ROUTING, percent=20, message=f"Routing → {diagnosis.canonical_scenario}")
+        if diagnosis.canonical_scenario == "unsupported":
+            _JOBS[job_id].status = JobStatus.ERROR
+            _JOBS[job_id].error = "We don't support this software yet."
+            return
+        scenario = SCENARIOS[diagnosis.canonical_scenario]
+        await asyncio.sleep(0.1)
+
+        # --- Stage 3: browser setup (REAL — Day 2) ---
+        _set(job_id, status=JobStatus.SETUP, percent=30, message=f"Launching browser: {scenario['title']}")
+
+        artifacts = job_dir(job_id)
+        session = BrowserSession(
+            job_id=job_id,
+            scenario=scenario,
+            artifacts_dir=artifacts,
+            headless=BROWSER_HEADLESS,
+            slow_mo=BROWSER_SLOW_MO,
+            viewport={"width": BROWSER_VIEWPORT_W, "height": BROWSER_VIEWPORT_H},
+        )
+        await session.launch()
+        _set(job_id, status=JobStatus.SETUP, percent=40, message="Running setup steps…")
+
+        setup_screenshots = await session.run_setup()
+        logger.info("[%s] setup produced %d screenshots", job_id, len(setup_screenshots))
+
+        # Stash session so Day 3 fix agent can pick it up
+        _SESSIONS[job_id] = session
+        _set(job_id, status=JobStatus.SETUP, percent=50, message="Browser ready for fix agent.")
+
+        # --- Stage 4: fix loop (REAL — Day 3) ---
+        _set(job_id, status=JobStatus.FIXING, percent=55, message="Agent is fixing the issue…")
+        fix_result = await fix(session, diagnosis)
+        logger.info(
+            "[%s] fix agent finished: success=%s steps=%d",
+            job_id, fix_result.success, fix_result.steps_taken,
+        )
+        _set(
+            job_id,
+            status=JobStatus.FIXING,
+            percent=80,
+            message=f"Fix {'complete' if fix_result.success else 'incomplete'} after {fix_result.steps_taken} steps.",
+        )
+
+        # --- Stage 5: render GIF / MP4 (REAL — Day 4) ---
+        _set(job_id, status=JobStatus.RENDERING, percent=85, message="Rendering GIF…")
+        render_result = await render(artifacts, job_id)
+
+        gif_url: str | None = None
+        mp4_url: str | None = None
+        duration_sec: float | None = None
+
+        if render_result:
+            gif_url = f"/static/{job_id}/{render_result.gif_path.name}"
+            if render_result.mp4_path:
+                mp4_url = f"/static/{job_id}/{render_result.mp4_path.name}"
+            duration_sec = render_result.duration_sec
+            _set(
+                job_id,
+                status=JobStatus.RENDERING,
+                percent=95,
+                message=f"Rendered {render_result.frame_count} frames → {duration_sec:.1f}s GIF.",
+            )
+        else:
+            _set(job_id, status=JobStatus.RENDERING, percent=95, message="No frames to render.")
+
+        # --- Done ---
+        _JOBS[job_id].result = JobResult(
+            gif_url=gif_url,
+            mp4_url=mp4_url,
+            duration_sec=duration_sec,
+            cost_usdc=None,
+            diagnosis=diagnosis,
+        )
+        _set(job_id, status=JobStatus.DONE, percent=100, message="Done.")
+        _JOBS[job_id].status = JobStatus.DONE
+
+    except Exception as e:  # noqa: BLE001
+        logger.exception("[%s] pipeline failed", job_id)
+        _JOBS[job_id].status = JobStatus.ERROR
+        _JOBS[job_id].error = str(e)
+        _JOBS[job_id].progress.message = f"error: {e}"
+
+    finally:
+        # Clean up: close browser and remove session reference.
+        _SESSIONS.pop(job_id, None)
+        if session:
+            await session.close()
