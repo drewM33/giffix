@@ -5,6 +5,7 @@ Day 2: stage 3 (browser setup) is real — Playwright launches, loads auth,
        and runs the scenario's setup_steps.
 Day 3: stage 4 (fix loop) is real — the fix agent drives the page.
 Day 4: stage 5 (render) is real — stitches fix screenshots into GIF / MP4.
+Day 5: stage 6 (settle) is real — USDC transfer via Circle Programmable Wallets.
 """
 
 from __future__ import annotations
@@ -16,12 +17,14 @@ from typing import Dict
 from backend.agents.diagnose import diagnose
 from backend.agents.fix import fix
 from backend.browser.session import BrowserSession
+from backend.chain.settlement import settle
 from backend.render.gif import render
 from backend.config import (
     BROWSER_HEADLESS,
     BROWSER_SLOW_MO,
     BROWSER_VIEWPORT_H,
     BROWSER_VIEWPORT_W,
+    SETTLE_AMOUNT_USDC,
     job_dir,
 )
 from backend.models import Job, JobProgress, JobResult, JobStatus
@@ -145,12 +148,35 @@ async def run_pipeline(job_id: str, screenshot_path: str, problem: str) -> None:
         else:
             _set(job_id, status=JobStatus.RENDERING, percent=95, message="No frames to render.")
 
+        # --- Stage 6: on-chain settlement (REAL — Day 5) ---
+        _set(job_id, status=JobStatus.SETTLING, percent=97, message="Settling on-chain…")
+        cost_usdc: float | None = None
+        tx_hash: str | None = None
+        blockchain: str | None = None
+
+        settlement = await settle(job_id, SETTLE_AMOUNT_USDC)
+        if settlement:
+            cost_usdc = float(settlement.amount_usdc)
+            tx_hash = settlement.tx_hash
+            blockchain = settlement.blockchain
+            _JOBS[job_id].progress.txns = 1
+            _set(
+                job_id,
+                status=JobStatus.SETTLING,
+                percent=99,
+                message=f"Settled {cost_usdc} USDC on {blockchain}.",
+            )
+        else:
+            _set(job_id, status=JobStatus.SETTLING, percent=99, message="Settlement skipped.")
+
         # --- Done ---
         _JOBS[job_id].result = JobResult(
             gif_url=gif_url,
             mp4_url=mp4_url,
             duration_sec=duration_sec,
-            cost_usdc=None,
+            cost_usdc=cost_usdc,
+            tx_hash=tx_hash,
+            blockchain=blockchain,
             diagnosis=diagnosis,
         )
         _set(job_id, status=JobStatus.DONE, percent=100, message="Done.")

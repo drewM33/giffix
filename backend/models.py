@@ -46,6 +46,7 @@ class JobStatus(str, Enum):
     SETUP = "setup"
     FIXING = "fixing"
     RENDERING = "rendering"
+    SETTLING = "settling"
     DONE = "done"
     ERROR = "error"
 
@@ -62,6 +63,8 @@ class JobResult(BaseModel):
     mp4_url: Optional[str] = None
     duration_sec: Optional[float] = None
     cost_usdc: Optional[float] = None
+    tx_hash: Optional[str] = None
+    blockchain: Optional[str] = None
     diagnosis: Optional[Diagnosis] = None
 
 

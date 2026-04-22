@@ -30,6 +30,15 @@ GIF_LAST_FRAME_HOLD_MS: int = int(os.getenv("GIF_LAST_FRAME_HOLD_MS", "2000"))
 GIF_MAX_WIDTH: int = int(os.getenv("GIF_MAX_WIDTH", "960"))
 RENDER_MP4: bool = os.getenv("RENDER_MP4", "true").lower() in ("true", "1", "yes")
 
+# --- On-chain settlement (Day 5) ---
+CIRCLE_API_KEY: str | None = os.getenv("CIRCLE_API_KEY")
+CIRCLE_ENTITY_SECRET: str | None = os.getenv("CIRCLE_ENTITY_SECRET")
+CIRCLE_COMPANY_WALLET_ID: str | None = os.getenv("CIRCLE_COMPANY_WALLET_ID")
+CIRCLE_PAYOUT_ADDRESS: str | None = os.getenv("CIRCLE_PAYOUT_ADDRESS")
+CIRCLE_USDC_TOKEN_ID: str | None = os.getenv("CIRCLE_USDC_TOKEN_ID")
+SETTLE_AMOUNT_USDC: str = os.getenv("SETTLE_AMOUNT_USDC", "0.01")
+SETTLE_ENABLED: bool = os.getenv("SETTLE_ENABLED", "false").lower() in ("true", "1", "yes")
+
 # --- Storage ---
 STORAGE_DIR: Path = Path(os.getenv("FIXGIF_STORAGE_DIR", "/tmp/fixgif"))
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
