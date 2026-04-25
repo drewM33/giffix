@@ -3,37 +3,33 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Literal, Optional
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
 
 # ---------- Diagnosis ----------
 
-Software = Literal["google_sheets", "notion", "gmail", "slack", "unknown"]
-ProblemType = Literal[
-    "formula_error",
-    "ui_misconfiguration",
-    "missing_setting",
-    "permission_issue",
-    "other",
-]
-CanonicalScenario = Literal[
-    "sheets_vlookup",
-    "sheets_format",
-    "notion_share",
-    "gmail_filter",
-    "slack_notify",
-    "unsupported",
-]
-
 
 class Diagnosis(BaseModel):
-    software: Software
-    problem_type: ProblemType
+    detected_app: str = Field(
+        ...,
+        description="Name of the application or website shown in the screenshot (e.g. 'Google Sheets', 'Notion', 'Slack', 'Google Gemini').",
+    )
+    detected_url: Optional[str] = Field(
+        None,
+        description="URL of the app if recognisable from the screenshot or provided by the user.",
+    )
+    problem_type: str = Field(
+        ...,
+        description="Short category like 'formula_error', 'ui_bug', 'permission_issue', etc.",
+    )
     root_cause: str = Field(..., description="One-sentence explanation of what's wrong.")
-    canonical_scenario: CanonicalScenario
     fix_intent: str = Field(..., description="What a successful fix would accomplish.")
+    fix_steps: str = Field(
+        ...,
+        description="Concise step-by-step description of how to fix this in the UI.",
+    )
     confidence: float = Field(..., ge=0.0, le=1.0)
 
 

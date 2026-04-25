@@ -194,3 +194,89 @@ async def test_render_mp4_skipped_when_ffmpeg_missing(artifacts_dir: Path):
     assert result is not None
     assert result.gif_path.exists()
     assert result.mp4_path is None
+
+
+# ---------------------------------------------------------------------------
+# Video-render path (preferred — requires ffmpeg)
+# ---------------------------------------------------------------------------
+
+
+def _make_test_webm(out_path: Path, *, seconds: int = 1) -> bool:
+    """Generate a tiny test .webm using ffmpeg's testsrc filter.
+
+    Returns False if ffmpeg isn't available, so the calling test can skip.
+    """
+    if not shutil.which("ffmpeg"):
+        return False
+    cmd = [
+        "ffmpeg", "-y", "-f", "lavfi",
+        "-i", f"testsrc=duration={seconds}:size=320x240:rate=15",
+        "-c:v", "libvpx", "-b:v", "200k",
+        str(out_path),
+    ]
+    try:
+        import subprocess
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        return r.returncode == 0 and out_path.exists() and out_path.stat().st_size > 0
+    except Exception:
+        return False
+
+
+@pytest.mark.asyncio
+async def test_render_uses_video_when_webm_present(artifacts_dir: Path):
+    """When session.webm exists and ffmpeg is on PATH, the video path is used."""
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg not installed")
+
+    webm = artifacts_dir / "session.webm"
+    if not _make_test_webm(webm, seconds=1):
+        pytest.skip("could not generate test webm")
+
+    # Frame screenshots also exist; the video path should win.
+    _create_frame(artifacts_dir / "fix_step_001.png", color="red")
+    _create_frame(artifacts_dir / "fix_step_002.png", color="green")
+
+    with patch("backend.render.gif.RENDER_MP4", True):
+        result = await render(artifacts_dir, "test-job")
+
+    assert result is not None
+    assert result.gif_path.exists()
+    assert result.gif_path.stat().st_size > 0
+    assert result.mp4_path is not None
+    assert result.mp4_path.exists()
+    assert result.duration_sec > 0
+    # Video path produces many frames (15 fps × ~1s); frame stitching would only produce 2.
+    assert result.frame_count > 2
+
+
+@pytest.mark.asyncio
+async def test_render_falls_back_when_video_render_fails(artifacts_dir: Path):
+    """If session.webm is corrupt/empty, fall back to frame stitching."""
+    # Empty webm so video render bails
+    (artifacts_dir / "session.webm").write_bytes(b"")
+    _create_frame(artifacts_dir / "fix_step_001.png", color="red")
+    _create_frame(artifacts_dir / "fix_step_002.png", color="green")
+
+    with patch("backend.render.gif.RENDER_MP4", False):
+        result = await render(artifacts_dir, "test-job")
+
+    assert result is not None
+    assert result.gif_path.exists()
+    # 2 frames came from the stitching fallback
+    assert result.frame_count == 2
+
+
+@pytest.mark.asyncio
+async def test_render_falls_back_when_ffmpeg_missing_with_video(artifacts_dir: Path):
+    """If session.webm exists but ffmpeg is missing, fall back to frame stitching."""
+    (artifacts_dir / "session.webm").write_bytes(b"fake webm")
+    _create_frame(artifacts_dir / "fix_step_001.png", color="red")
+    _create_frame(artifacts_dir / "fix_step_002.png", color="green")
+
+    with patch("backend.render.gif.shutil.which", return_value=None), \
+         patch("backend.render.gif.RENDER_MP4", False):
+        result = await render(artifacts_dir, "test-job")
+
+    assert result is not None
+    assert result.gif_path.exists()
+    assert result.frame_count == 2

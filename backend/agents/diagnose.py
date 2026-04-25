@@ -1,15 +1,15 @@
 """Diagnose agent — Gemini Flash takes a screenshot + problem text and returns
-a structured JSON diagnosis routing the issue to one of the canonical
-scenarios.
+a structured JSON diagnosis with the detected app and a fix plan.
 
 Usage:
     from backend.agents.diagnose import diagnose
     d = await diagnose(screenshot_path, problem_text)
-    print(d.canonical_scenario)
+    print(d.detected_app)
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -20,63 +20,47 @@ from google.genai import types
 
 from backend.config import GEMINI_API_KEY, GEMINI_DIAGNOSE_MODEL
 from backend.models import Diagnosis
-from backend.scenarios.registry import all_ids, prompt_catalog
 
 logger = logging.getLogger(__name__)
 
 
-# Schema passed to Gemini's structured-output mode. Mirrors `Diagnosis`.
 RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
-        "software": {
-            "type": "STRING",
-            "enum": ["google_sheets", "notion", "gmail", "slack", "unknown"],
-        },
-        "problem_type": {
-            "type": "STRING",
-            "enum": [
-                "formula_error",
-                "ui_misconfiguration",
-                "missing_setting",
-                "permission_issue",
-                "other",
-            ],
-        },
+        "detected_app": {"type": "STRING"},
+        "detected_url": {"type": "STRING"},
+        "problem_type": {"type": "STRING"},
         "root_cause": {"type": "STRING"},
-        "canonical_scenario": {
-            "type": "STRING",
-            "enum": all_ids() + ["unsupported"],
-        },
         "fix_intent": {"type": "STRING"},
+        "fix_steps": {"type": "STRING"},
         "confidence": {"type": "NUMBER"},
     },
     "required": [
-        "software",
+        "detected_app",
         "problem_type",
         "root_cause",
-        "canonical_scenario",
         "fix_intent",
+        "fix_steps",
         "confidence",
     ],
 }
 
 
 def _system_prompt() -> str:
-    return f"""You are the diagnose agent for Fix GIF, a tool that turns a user's screenshot of a broken-app problem into a short demo GIF showing the fix.
+    return """You are the diagnose agent for Fix GIF, a tool that turns a user's screenshot of a broken-app problem into a short demo GIF showing the fix.
 
-Your job: look at the screenshot + the user's one-line problem description, and route it to exactly ONE of the supported canonical scenarios below. If the problem clearly does not match any of them, return canonical_scenario = "unsupported".
+Your job: look at the screenshot + the user's problem description, identify WHICH application or website is shown, and produce a diagnosis with a fix plan.
 
-Supported scenarios:
-{prompt_catalog()}
+Instructions:
+- `detected_app`: The name of the application or website visible in the screenshot (e.g. "Google Sheets", "Notion", "Gmail", "Slack", "Google Gemini", "VS Code", "Figma", "GitHub", etc.). Be specific.
+- `detected_url`: If you can determine the URL from the screenshot (e.g. visible address bar, recognizable UI), provide it. Otherwise leave empty.
+- `problem_type`: A short category for the issue (e.g. "formula_error", "ui_bug", "button_not_working", "permission_issue", "formatting", "configuration").
+- `root_cause`: One sentence in plain English explaining what's wrong.
+- `fix_intent`: One sentence describing what a successful fix would accomplish.
+- `fix_steps`: A concise step-by-step description of the UI actions needed to fix this issue. Be specific about what to click, type, select, etc.
+- `confidence`: Your confidence in the diagnosis, 0.0–1.0.
 
-Routing rules:
-- Choose the scenario whose `fix_description` most directly resolves what's visible in the screenshot.
-- Be conservative: if confidence < 0.5, return "unsupported" rather than mis-route.
-- `software` should reflect what the screenshot actually shows (use "unknown" if you can't tell).
-- `root_cause` is one sentence in plain English.
-- `fix_intent` is one sentence describing what a successful fix would accomplish (used downstream as the goal for the fix agent).
-- `confidence` is your overall confidence in the routing, 0.0–1.0.
+If the user provides an app name or URL hint, use it to improve your diagnosis.
 
 Return ONLY the JSON object — no prose, no markdown.
 """
@@ -90,7 +74,11 @@ def _client() -> genai.Client:
     return genai.Client(api_key=GEMINI_API_KEY)
 
 
-async def diagnose(screenshot_path: str | Path, problem: str) -> Diagnosis:
+async def diagnose(
+    screenshot_path: str | Path,
+    problem: str,
+    app_hint: str = "",
+) -> Diagnosis:
     """Run the diagnose agent and return a parsed Diagnosis."""
     screenshot_path = Path(screenshot_path)
     if not screenshot_path.exists():
@@ -99,12 +87,14 @@ async def diagnose(screenshot_path: str | Path, problem: str) -> Diagnosis:
     image_bytes = screenshot_path.read_bytes()
     client = _client()
 
+    user_text = f"User's problem description: {problem}"
+    if app_hint:
+        user_text += f"\nUser-provided app name or URL: {app_hint}"
+    user_text += "\n\nDiagnose the issue and describe the fix steps."
+
     contents = [
         types.Part.from_bytes(data=image_bytes, mime_type="image/png"),
-        types.Part.from_text(
-            text=f"User's problem description: {problem}\n\n"
-            "Diagnose the issue and route it to one of the supported scenarios."
-        ),
+        types.Part.from_text(text=user_text),
     ]
 
     config = types.GenerateContentConfig(
@@ -115,11 +105,24 @@ async def diagnose(screenshot_path: str | Path, problem: str) -> Diagnosis:
     )
 
     logger.info("Calling Gemini model=%s for diagnosis", GEMINI_DIAGNOSE_MODEL)
-    response = await client.aio.models.generate_content(
-        model=GEMINI_DIAGNOSE_MODEL,
-        contents=contents,
-        config=config,
-    )
+    response = None
+    for attempt in range(5):
+        try:
+            response = await client.aio.models.generate_content(
+                model=GEMINI_DIAGNOSE_MODEL,
+                contents=contents,
+                config=config,
+            )
+            break
+        except Exception as api_err:
+            if attempt < 4 and "503" in str(api_err):
+                wait = 2 ** attempt
+                logger.warning("Gemini 503 during diagnosis, retrying in %ds (attempt %d/5)", wait, attempt + 1)
+                await asyncio.sleep(wait)
+            else:
+                raise
+    if response is None:
+        raise RuntimeError("Gemini API failed after 5 retries during diagnosis")
 
     raw = response.text or ""
     try:

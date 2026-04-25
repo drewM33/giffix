@@ -144,12 +144,32 @@ def all_ids() -> List[str]:
     return list(SCENARIOS.keys())
 
 
-def prompt_catalog() -> str:
-    """Human-readable list of scenarios for the diagnose prompt.
+_APP_ALIASES: Dict[str, str] = {
+    "google sheets": "sheets_vlookup",
+    "sheets": "sheets_vlookup",
+    "notion": "notion_share",
+    "gmail": "gmail_filter",
+    "slack": "slack_notify",
+}
 
-    The diagnose model uses this to route deterministically to a known
-    scenario. Keep entries terse — one line per scenario.
+
+def lookup_by_app(detected_app: str) -> Scenario | None:
+    """Best-effort match from a free-form app name to a known scenario.
+
+    Returns None if no match — the pipeline will build a dynamic scenario.
     """
+    key = detected_app.strip().lower()
+    scenario_id = _APP_ALIASES.get(key)
+    if scenario_id:
+        return SCENARIOS[scenario_id]
+    for alias, sid in _APP_ALIASES.items():
+        if alias in key or key in alias:
+            return SCENARIOS[sid]
+    return None
+
+
+def prompt_catalog() -> str:
+    """Human-readable list of scenarios for the diagnose prompt."""
     lines = []
     for s in SCENARIOS.values():
         lines.append(f"- {s['id']} ({s['software']}): {s['title']}. Fix: {s['fix_description']}")

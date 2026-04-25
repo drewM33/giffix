@@ -46,11 +46,11 @@ TEST_HTML = textwrap.dedent("""\
 """)
 
 DIAGNOSIS = Diagnosis(
-    software="google_sheets",
+    detected_app="Google Sheets",
     problem_type="ui_misconfiguration",
     root_cause="Number column shows raw floats instead of currency.",
-    canonical_scenario="sheets_format",
     fix_intent="Apply currency formatting to the selected column.",
+    fix_steps="Select the column, open Format > Number > Currency.",
     confidence=0.95,
 )
 

@@ -40,6 +40,7 @@ class BrowserSession:
         headless: bool = True,
         slow_mo: int = 0,
         viewport: dict | None = None,
+        record_video: bool = True,
     ):
         self.job_id = job_id
         self.scenario = scenario
@@ -47,11 +48,13 @@ class BrowserSession:
         self.headless = headless
         self.slow_mo = slow_mo
         self.viewport = viewport or {"width": 1280, "height": 800}
+        self.record_video = record_video
 
         self._pw = None
         self.browser: Browser | None = None
         self.context: BrowserContext | None = None
         self.page: Page | None = None
+        self.video_path: Path | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -70,23 +73,34 @@ class BrowserSession:
             "viewport": self.viewport,
             "ignore_https_errors": True,
         }
-        auth_path = Path(self.scenario["auth_file"])
-        if auth_path.exists():
-            context_kwargs["storage_state"] = str(auth_path)
-            logger.info("[%s] loading auth state from %s", self.job_id, auth_path)
-        else:
-            logger.warning(
-                "[%s] auth file %s not found — launching without auth",
-                self.job_id,
-                auth_path,
-            )
+        if self.record_video:
+            self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+            context_kwargs["record_video_dir"] = str(self.artifacts_dir)
+            context_kwargs["record_video_size"] = self.viewport
+        auth_file = self.scenario.get("auth_file", "")
+        if auth_file:
+            auth_path = Path(auth_file)
+            if auth_path.exists():
+                context_kwargs["storage_state"] = str(auth_path)
+                logger.info("[%s] loading auth state from %s", self.job_id, auth_path)
+            else:
+                logger.warning(
+                    "[%s] auth file %s not found — launching without auth",
+                    self.job_id,
+                    auth_path,
+                )
 
         self.context = await self.browser.new_context(**context_kwargs)
         self.page = await self.context.new_page()
 
-        url = self.scenario["url"]
-        logger.info("[%s] navigating to %s", self.job_id, url)
-        await self.page.goto(url, wait_until="domcontentloaded")
+        url = self.scenario.get("url", "")
+        if url and url.startswith(("http://", "https://", "file://")):
+            logger.info("[%s] navigating to %s", self.job_id, url)
+            await self.page.goto(url, wait_until="domcontentloaded")
+        else:
+            if url:
+                logger.warning("[%s] ignoring invalid URL: %s", self.job_id, url)
+            logger.info("[%s] no valid URL in scenario — browser opened to blank page", self.job_id)
 
         await self._screenshot("after_navigate")
         return self.page
@@ -112,7 +126,18 @@ class BrowserSession:
         return screenshots
 
     async def close(self) -> None:
-        """Tear down browser. Safe to call multiple times."""
+        """Tear down browser. Safe to call multiple times.
+
+        If video recording was enabled, the .webm is saved to
+        ``artifacts_dir / "session.webm"`` after the context closes.
+        """
+        page_video = None
+        if self.record_video and self.page is not None:
+            try:
+                page_video = self.page.video
+            except Exception:  # noqa: BLE001
+                page_video = None
+
         if self.context:
             try:
                 await self.context.close()
@@ -120,6 +145,16 @@ class BrowserSession:
                 pass
             self.context = None
             self.page = None
+
+        if page_video is not None:
+            try:
+                target = self.artifacts_dir / "session.webm"
+                await page_video.save_as(str(target))
+                self.video_path = target
+                logger.info("[%s] saved session video: %s", self.job_id, target)
+            except Exception:  # noqa: BLE001
+                logger.exception("[%s] failed to save session video", self.job_id)
+
         if self.browser:
             try:
                 await self.browser.close()
@@ -132,6 +167,18 @@ class BrowserSession:
             except Exception:  # noqa: BLE001
                 pass
             self._pw = None
+
+        # Clean up any orphan .webm files Playwright might have left behind
+        # (e.g. from save_as it copies, leaving the original temp file).
+        if self.record_video:
+            try:
+                target = self.artifacts_dir / "session.webm"
+                for webm in self.artifacts_dir.glob("*.webm"):
+                    if webm.resolve() != target.resolve():
+                        webm.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001
+                pass
+
         logger.info("[%s] browser session closed", self.job_id)
 
     # ------------------------------------------------------------------

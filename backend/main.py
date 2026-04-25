@@ -5,12 +5,16 @@ from __future__ import annotations
 import logging
 from uuid import uuid4
 
+from pathlib import Path
+
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.config import STORAGE_DIR, job_dir
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 from backend.pipeline import create_job, get_status, run_pipeline
 
 logging.basicConfig(
@@ -42,6 +46,7 @@ async def create_fix(
     background: BackgroundTasks,
     screenshot: UploadFile = File(...),
     problem: str = Form(...),
+    app_hint: str = Form(""),
 ) -> dict:
     if not screenshot.content_type or not screenshot.content_type.startswith("image/"):
         raise HTTPException(status_code=400, detail="screenshot must be an image")
@@ -51,7 +56,7 @@ async def create_fix(
     target.write_bytes(await screenshot.read())
 
     create_job(job_id)
-    background.add_task(run_pipeline, job_id, str(target), problem)
+    background.add_task(run_pipeline, job_id, str(target), problem, app_hint)
 
     return {"job_id": job_id}
 
@@ -62,3 +67,8 @@ async def fix_status(job_id: str) -> JSONResponse:
     if status.get("status") == "unknown":
         raise HTTPException(status_code=404, detail="job not found")
     return JSONResponse(status)
+
+
+@app.get("/")
+async def index() -> FileResponse:
+    return FileResponse(FRONTEND_DIR / "index.html")

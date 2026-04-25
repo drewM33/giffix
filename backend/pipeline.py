@@ -27,10 +27,78 @@ from backend.config import (
     SETTLE_AMOUNT_USDC,
     job_dir,
 )
-from backend.models import Job, JobProgress, JobResult, JobStatus
-from backend.scenarios.registry import SCENARIOS
+from backend.models import Diagnosis, Job, JobProgress, JobResult, JobStatus
+from backend.scenarios.registry import SCENARIOS, lookup_by_app
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Routing safety net — refuse to produce blank GIFs for un-automatable issues
+# ---------------------------------------------------------------------------
+
+# Apps whose "fix" lives in the browser/OS chrome (toolbars, native menus,
+# system preferences, file explorers, IDEs). Playwright drives webpage
+# content only, so any of these would just produce a blank/about:blank
+# recording. Better to fail loud than to render a white GIF.
+_UNAUTOMATABLE_APPS: frozenset[str] = frozenset({
+    "google chrome", "chrome", "chromium", "safari", "firefox",
+    "microsoft edge", "edge", "brave", "opera", "browser", "web browser",
+    "macos", "mac os", "mac os x", "osx", "windows", "windows 10",
+    "windows 11", "linux", "ubuntu", "operating system",
+    "finder", "file explorer", "explorer",
+    "terminal", "iterm", "iterm2",
+    "vs code", "visual studio code", "xcode", "intellij", "pycharm",
+    "spotlight", "system preferences", "system settings",
+})
+
+# If the diagnosed fix mentions any of these phrases, we're probably being
+# asked to drive the browser/OS chrome.
+_UNAUTOMATABLE_FIX_KEYWORDS: tuple[str, ...] = (
+    "browser toolbar", "chrome toolbar", "extensions toolbar",
+    "address bar", "url bar",
+    "right-click on the desktop", "system tray", "menu bar",
+    "task bar", "taskbar", "start menu", "dock",
+    "system preferences", "system settings",
+)
+
+
+def _unautomatable_reason(diagnosis: Diagnosis) -> str | None:
+    """Return a human-readable refusal message, or None if we can attempt the fix.
+
+    Specific guidance (e.g. extension removal) is checked first so the user
+    gets the most actionable advice.
+    """
+    app = (diagnosis.detected_app or "").strip().lower()
+    fix_text = (diagnosis.fix_steps or "").lower() + " " + (diagnosis.fix_intent or "").lower()
+
+    # Most actionable check first: browser extension removal — point them at
+    # chrome://extensions/ which they can use directly.
+    if "extension" in fix_text and ("remove" in fix_text or "uninstall" in fix_text):
+        return (
+            "Removing browser extensions happens in Chrome's native UI, which "
+            "we can't auto-record. Open chrome://extensions/ in your browser "
+            "and click 'Remove' on the extension you want to uninstall."
+        )
+
+    for kw in _UNAUTOMATABLE_FIX_KEYWORDS:
+        if kw in fix_text:
+            return (
+                f"This fix lives in the browser/OS chrome ({kw!r}), which we "
+                f"can't auto-record. Try a problem that happens inside a "
+                f"webpage instead."
+            )
+
+    if app in _UNAUTOMATABLE_APPS:
+        return (
+            f"We can't auto-record a fix for {diagnosis.detected_app}. "
+            f"Its UI lives in the browser/OS chrome (toolbars, native menus, "
+            f"system settings) which we can't drive in an automated browser. "
+            f"Try a problem inside a webpage — like Google Sheets, Notion, "
+            f"Gmail, or Slack."
+        )
+
+    return None
 
 
 # In-memory job store. Single-process only; fine for hackathon.
@@ -67,7 +135,12 @@ def get_session(job_id: str) -> BrowserSession | None:
     return _SESSIONS.get(job_id)
 
 
-async def run_pipeline(job_id: str, screenshot_path: str, problem: str) -> None:
+async def run_pipeline(
+    job_id: str,
+    screenshot_path: str,
+    problem: str,
+    app_hint: str = "",
+) -> None:
     """Background task — runs the full pipeline end-to-end."""
     if job_id not in _JOBS:
         create_job(job_id)
@@ -75,22 +148,52 @@ async def run_pipeline(job_id: str, screenshot_path: str, problem: str) -> None:
     session: BrowserSession | None = None
 
     try:
-        # --- Stage 1: diagnose (REAL — Day 1) ---
+        # --- Stage 1: diagnose ---
         _set(job_id, status=JobStatus.DIAGNOSING, percent=10, message="Looking at the screenshot…")
-        diagnosis = await diagnose(screenshot_path, problem)
+        diagnosis = await diagnose(screenshot_path, problem, app_hint=app_hint)
         _JOBS[job_id].result.diagnosis = diagnosis
         logger.info("[%s] diagnosis: %s", job_id, diagnosis.model_dump())
 
-        # --- Stage 2: route to canonical scenario (REAL — Day 1) ---
-        _set(job_id, status=JobStatus.ROUTING, percent=20, message=f"Routing → {diagnosis.canonical_scenario}")
-        if diagnosis.canonical_scenario == "unsupported":
-            _JOBS[job_id].status = JobStatus.ERROR
-            _JOBS[job_id].error = "We don't support this software yet."
-            return
-        scenario = SCENARIOS[diagnosis.canonical_scenario]
+        # --- Stage 2: route — build scenario from diagnosis ---
+        _set(job_id, status=JobStatus.ROUTING, percent=20, message=f"Detected: {diagnosis.detected_app}")
+
+        known = lookup_by_app(diagnosis.detected_app)
+        if known:
+            scenario = known
+            logger.info("[%s] matched known scenario: %s", job_id, scenario["id"])
+        else:
+            # Refuse to produce a blank GIF for un-automatable surfaces
+            # (browser chrome, OS settings, native menus, etc.).
+            refusal = _unautomatable_reason(diagnosis)
+            if refusal:
+                logger.warning("[%s] refusing un-automatable fix: %s", job_id, refusal)
+                raise RuntimeError(refusal)
+
+            raw_url = diagnosis.detected_url or app_hint or ""
+            url = raw_url if raw_url.startswith(("http://", "https://")) else ""
+            if not url:
+                # No URL means we'd open about:blank and screenshot nothing.
+                # That's the bug that produced the white GIF — fail loud instead.
+                raise RuntimeError(
+                    f"We need a URL to reproduce this fix for "
+                    f"{diagnosis.detected_app}, but couldn't find one. "
+                    f"Re-submit and paste the page's URL in the "
+                    f"'App name or website URL' field."
+                )
+
+            scenario = {
+                "id": "dynamic",
+                "software": diagnosis.detected_app.lower().replace(" ", "_"),
+                "title": f"Fix: {diagnosis.detected_app}",
+                "url": url,
+                "auth_file": "",
+                "setup_steps": [],
+                "fix_description": diagnosis.fix_steps,
+            }
+            logger.info("[%s] dynamic scenario for %s (url=%s)", job_id, diagnosis.detected_app, url)
         await asyncio.sleep(0.1)
 
-        # --- Stage 3: browser setup (REAL — Day 2) ---
+        # --- Stage 3: browser setup ---
         _set(job_id, status=JobStatus.SETUP, percent=30, message=f"Launching browser: {scenario['title']}")
 
         artifacts = job_dir(job_id)

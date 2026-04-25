@@ -12,6 +12,11 @@ source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
 
+# ffmpeg powers the video → GIF pipeline (smooth recording instead of
+# slideshow). The renderer falls back to frame-stitching if it's missing.
+brew install ffmpeg            # macOS
+# apt install ffmpeg           # Debian / Ubuntu
+
 cp .env.example .env
 # edit .env and set GEMINI_API_KEY
 
@@ -60,8 +65,21 @@ curl http://localhost:8000/api/fix/<uuid>
 | 2. Route to canonical scenario | 1 | real |
 | 3. Browser setup (Playwright) | 2 | real |
 | 4. Fix loop (agentic Gemini) | 3 | real |
-| 5. Render GIF / MP4 | 4 | real |
+| 5. Render GIF / MP4 | 4 | real (video-recorded via Playwright + ffmpeg) |
 | 6. USDC settlement (Circle) | 5 | real |
+
+The renderer prefers Playwright's continuous video recording (`session.webm`)
+and converts it to a smooth GIF + H.264 MP4 with ffmpeg's two-pass palette
+pipeline. Frame-stitching from `fix_step_*.png` is the fallback when ffmpeg
+isn't available.
+
+### Refusals (no more blank GIFs)
+
+The router refuses to start a session for issues that can't be reproduced in
+a webpage — browser toolbars, native menus, OS settings, file explorers,
+IDEs, etc. Instead of producing a blank GIF, the job ends with a clear
+error explaining why and how the user can fix it manually. See
+`backend/pipeline.py::_unautomatable_reason`.
 
 ## Layout
 
@@ -88,8 +106,10 @@ frontend/
   index.html          # Upload + progress + GIF viewer widget
 tests/
   test_browser_harness.py  # Day 2 smoke tests
+  test_browser_video.py    # Verifies session.webm is produced
   test_fix_agent.py        # Day 3 fix loop tests (mocked Gemini)
-  test_render.py           # Day 4 GIF render tests
+  test_render.py           # Day 4 GIF render tests (frame + video paths)
+  test_pipeline_routing.py # Fail-loud routing for un-automatable fixes
   test_settlement.py       # Day 5 settlement tests (mocked Circle)
 ```
 

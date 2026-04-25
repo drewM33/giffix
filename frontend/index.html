@@ -134,7 +134,8 @@
       resize: vertical;
     }
 
-    .field textarea:focus {
+    .field textarea:focus,
+    .field input[type="text"]:focus {
       outline: none;
       border-color: var(--accent);
     }
@@ -337,7 +338,21 @@
 
       <div class="field">
         <label for="problem-input">What's wrong?</label>
-        <textarea id="problem-input" placeholder="e.g. VLOOKUP returns #N/A for every row"></textarea>
+        <textarea id="problem-input" placeholder="e.g. The + button is not working"></textarea>
+      </div>
+
+      <div class="field">
+        <label for="app-hint-input">App name or website URL <span style="font-weight:400;text-transform:none;letter-spacing:0">(optional)</span></label>
+        <input type="text" id="app-hint-input" placeholder="e.g. Google Gemini, https://gemini.google.com" style="
+          width:100%;
+          background:var(--bg);
+          border:1px solid var(--border);
+          border-radius:8px;
+          color:var(--text);
+          padding:0.75rem;
+          font-size:0.95rem;
+          font-family:inherit;
+        " />
       </div>
 
       <button class="btn" id="submit-btn" disabled>Fix it</button>
@@ -397,6 +412,7 @@ const dropLabel = document.getElementById("drop-label");
 const dropFilename = document.getElementById("drop-filename");
 const previewThumb = document.getElementById("preview-thumb");
 const problemInput = document.getElementById("problem-input");
+const appHintInput = document.getElementById("app-hint-input");
 const submitBtn = document.getElementById("submit-btn");
 const uploadSection = document.getElementById("upload-section");
 const progressSection = document.getElementById("progress-section");
@@ -453,6 +469,8 @@ submitBtn.addEventListener("click", async () => {
   const form = new FormData();
   form.append("screenshot", selectedFile);
   form.append("problem", problemInput.value.trim());
+  const hint = appHintInput.value.trim();
+  if (hint) form.append("app_hint", hint);
 
   submitBtn.disabled = true;
   submitBtn.textContent = "Submitting...";
@@ -492,6 +510,17 @@ async function pollJob(jobId) {
     } else if (data.status === "error") {
       clearInterval(pollTimer);
       showError(data.error || "Pipeline failed.");
+      // If we got far enough to have a diagnosis, surface it so the user
+      // can see what we detected and why we refused.
+      const diag = data.result?.diagnosis;
+      if (diag) {
+        resultDiagnosis.innerHTML = `
+          <strong>${diag.root_cause || ""}</strong><br/>
+          <span class="dim">Detected: ${diag.detected_app || "unknown"} / ${diag.problem_type || "—"}</span>
+        `;
+        resultDiagnosis.style.display = "block";
+        resultSection.classList.add("visible");
+      }
       resetBtn.classList.add("visible");
     }
   } catch (err) {
@@ -558,7 +587,7 @@ function showResult(data) {
   if (d) {
     resultDiagnosis.innerHTML = `
       <strong>${d.root_cause}</strong><br/>
-      <span class="dim">${d.software} / ${d.problem_type} / ${d.canonical_scenario}</span><br/>
+      <span class="dim">${d.detected_app} / ${d.problem_type}</span><br/>
       <span class="dim">Fix: ${d.fix_intent}</span>
     `;
     resultDiagnosis.style.display = "block";
@@ -584,6 +613,7 @@ resetBtn.addEventListener("click", () => {
   selectedFile = null;
   fileInput.value = "";
   problemInput.value = "";
+  appHintInput.value = "";
   dropZone.classList.remove("has-file");
   dropFilename.textContent = "";
   previewThumb.style.display = "none";

@@ -8,6 +8,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
@@ -145,7 +146,7 @@ async def fix(
 
     max_steps = max_steps if max_steps is not None else FIX_MAX_STEPS
     scenario = session.scenario
-    fix_description = scenario.get("fix_description", "")
+    fix_description = scenario.get("fix_description", "") or diagnosis.fix_steps
     fix_intent = diagnosis.fix_intent
 
     client = _client()
@@ -175,11 +176,24 @@ async def fix(
         ]
 
         logger.info("[%s] calling Gemini model=%s step=%d", session.job_id, GEMINI_FIX_MODEL, step_num)
-        response = await client.aio.models.generate_content(
-            model=GEMINI_FIX_MODEL,
-            contents=contents,
-            config=config,
-        )
+        response = None
+        for attempt in range(5):
+            try:
+                response = await client.aio.models.generate_content(
+                    model=GEMINI_FIX_MODEL,
+                    contents=contents,
+                    config=config,
+                )
+                break
+            except Exception as api_err:
+                if attempt < 4 and "503" in str(api_err):
+                    wait = 2 ** attempt
+                    logger.warning("[%s] Gemini 503 at step %d, retrying in %ds (attempt %d/5)", session.job_id, step_num, wait, attempt + 1)
+                    await asyncio.sleep(wait)
+                else:
+                    raise
+        if response is None:
+            raise RuntimeError(f"Gemini API failed after 5 retries at step {step_num}")
 
         raw = response.text or ""
         try:
