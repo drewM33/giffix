@@ -19,10 +19,17 @@ GEMINI_FIX_MODEL: str = os.getenv("GEMINI_FIX_MODEL", "gemini-2.5-flash")
 FIX_MAX_STEPS: int = int(os.getenv("FIX_MAX_STEPS", "15"))
 
 # --- Browser harness (Day 2) ---
-BROWSER_HEADLESS: bool = os.getenv("BROWSER_HEADLESS", "true").lower() in ("true", "1", "yes")
+# Default to a visible window so the user can solve bot challenges
+# (Cloudflare / Turnstile / hCaptcha) when they appear. Set
+# BROWSER_HEADLESS=true for CI / unattended runs.
+BROWSER_HEADLESS: bool = os.getenv("BROWSER_HEADLESS", "false").lower() in ("true", "1", "yes")
 BROWSER_SLOW_MO: int = int(os.getenv("BROWSER_SLOW_MO", "0"))
 BROWSER_VIEWPORT_W: int = int(os.getenv("BROWSER_VIEWPORT_W", "1280"))
 BROWSER_VIEWPORT_H: int = int(os.getenv("BROWSER_VIEWPORT_H", "800"))
+# How long to pause for a human to solve a bot challenge in the headed
+# browser window before failing loud. 0 disables the pause entirely
+# (any detected challenge becomes an immediate error).
+CHALLENGE_PAUSE_MS: int = int(os.getenv("CHALLENGE_PAUSE_MS", "60000"))
 
 # --- GIF / MP4 rendering (Day 4) ---
 GIF_FRAME_DURATION_MS: int = int(os.getenv("GIF_FRAME_DURATION_MS", "800"))

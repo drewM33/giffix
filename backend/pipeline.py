@@ -24,6 +24,7 @@ from backend.config import (
     BROWSER_SLOW_MO,
     BROWSER_VIEWPORT_H,
     BROWSER_VIEWPORT_W,
+    CHALLENGE_PAUSE_MS,
     SETTLE_AMOUNT_USDC,
     job_dir,
 )
@@ -204,6 +205,7 @@ async def run_pipeline(
             headless=BROWSER_HEADLESS,
             slow_mo=BROWSER_SLOW_MO,
             viewport={"width": BROWSER_VIEWPORT_W, "height": BROWSER_VIEWPORT_H},
+            challenge_pause_ms=CHALLENGE_PAUSE_MS,
         )
         await session.launch()
         _set(job_id, status=JobStatus.SETUP, percent=40, message="Running setup steps…")
@@ -222,11 +224,20 @@ async def run_pipeline(
             "[%s] fix agent finished: success=%s steps=%d",
             job_id, fix_result.success, fix_result.steps_taken,
         )
+
+        # If the fix didn't actually complete, fail loud — don't render a
+        # GIF that misleads the user into thinking the fix worked.
+        if not fix_result.success:
+            err = fix_result.error or (
+                f"Fix agent didn't complete in {fix_result.steps_taken} steps."
+            )
+            raise RuntimeError(f"Fix incomplete: {err}")
+
         _set(
             job_id,
             status=JobStatus.FIXING,
             percent=80,
-            message=f"Fix {'complete' if fix_result.success else 'incomplete'} after {fix_result.steps_taken} steps.",
+            message=f"Fix complete after {fix_result.steps_taken} steps.",
         )
 
         # --- Stage 5: render GIF / MP4 (REAL — Day 4) ---

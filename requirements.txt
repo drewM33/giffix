@@ -8,3 +8,8 @@ pydantic>=2.9.0
 playwright>=1.49.0
 Pillow>=10.4.0
 cryptography>=44.0.0
+
+# Test deps
+pytest>=8.0.0
+pytest-asyncio>=1.0.0
+pytest-timeout>=2.4.0

@@ -21,11 +21,21 @@ from typing import TYPE_CHECKING
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 
 from backend.browser.actions import run_steps
+from backend.browser.challenge import detect_bot_challenge, wait_for_challenge_clear
 
 if TYPE_CHECKING:
     from backend.scenarios.registry import Scenario
 
 logger = logging.getLogger(__name__)
+
+
+# A realistic Chrome UA on macOS, kept in sync with what desktop Chrome ships.
+# Defeats the most common "is this HeadlessChrome?" sniff.
+_REAL_CHROME_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class BrowserSession:
@@ -41,6 +51,7 @@ class BrowserSession:
         slow_mo: int = 0,
         viewport: dict | None = None,
         record_video: bool = True,
+        challenge_pause_ms: int = 0,
     ):
         self.job_id = job_id
         self.scenario = scenario
@@ -49,6 +60,10 @@ class BrowserSession:
         self.slow_mo = slow_mo
         self.viewport = viewport or {"width": 1280, "height": 800}
         self.record_video = record_video
+        # Time we'll pause for a real human to solve a Cloudflare / hCaptcha /
+        # reCAPTCHA challenge in the headed browser window. 0 disables the
+        # pause and turns detection into a fail-loud signal.
+        self.challenge_pause_ms = challenge_pause_ms
 
         self._pw = None
         self.browser: Browser | None = None
@@ -62,16 +77,28 @@ class BrowserSession:
 
     async def launch(self) -> Page:
         """Start browser, load auth state (if available), and navigate to the
-        scenario URL. Returns the Page for downstream callers."""
+        scenario URL. Returns the Page for downstream callers.
+
+        Drops the ``--enable-automation`` flag and uses a real Chrome
+        user-agent string so we look less like a bot. If the scenario URL
+        leads to a known bot challenge (Cloudflare, Turnstile, hCaptcha,
+        reCAPTCHA), we pause for ``challenge_pause_ms`` to let a human in
+        the headed window click through, then fail loud if the challenge
+        is still on screen.
+        """
         self._pw = await async_playwright().start()
         self.browser = await self._pw.chromium.launch(
             headless=self.headless,
             slow_mo=self.slow_mo,
+            # Anti-detection hygiene: don't advertise we're a webdriver.
+            args=["--disable-blink-features=AutomationControlled"],
+            ignore_default_args=["--enable-automation"],
         )
 
         context_kwargs: dict = {
             "viewport": self.viewport,
             "ignore_https_errors": True,
+            "user_agent": _REAL_CHROME_UA,
         }
         if self.record_video:
             self.artifacts_dir.mkdir(parents=True, exist_ok=True)
@@ -97,6 +124,7 @@ class BrowserSession:
         if url and url.startswith(("http://", "https://", "file://")):
             logger.info("[%s] navigating to %s", self.job_id, url)
             await self.page.goto(url, wait_until="domcontentloaded")
+            await self._handle_bot_challenge(stage="after_navigate")
         else:
             if url:
                 logger.warning("[%s] ignoring invalid URL: %s", self.job_id, url)
@@ -122,8 +150,52 @@ class BrowserSession:
             screenshot_dir=self.artifacts_dir,
         )
 
+        await self._handle_bot_challenge(stage="after_setup")
         await self._screenshot("after_setup")
         return screenshots
+
+    async def _handle_bot_challenge(self, *, stage: str) -> None:
+        """If the page is on a bot challenge, pause for it to clear or fail loud.
+
+        Headed mode + nonzero ``challenge_pause_ms`` lets the user solve it
+        manually. If the challenge is still on screen after the pause (or
+        we're in headless mode where no human can click), raise so the
+        pipeline can surface a clear error instead of wasting fix steps on
+        a checkbox that lives in a cross-origin iframe.
+        """
+        if self.page is None:
+            return
+
+        challenge = await detect_bot_challenge(self.page)
+        if challenge is None:
+            return
+
+        await self._screenshot(f"challenge_{stage}")
+
+        if self.challenge_pause_ms <= 0 or self.headless:
+            raise RuntimeError(
+                f"{challenge} blocked the agent at the {stage} stage. "
+                f"This site uses a bot defense that we can't bypass. "
+                f"Re-run with BROWSER_HEADLESS=false (and a non-zero "
+                f"CHALLENGE_PAUSE_MS) so you can solve the challenge in "
+                f"the browser window before the agent continues."
+            )
+
+        logger.warning(
+            "[%s] %s detected at %s — pausing up to %ds for manual solve",
+            self.job_id, challenge, stage, self.challenge_pause_ms // 1000,
+        )
+        cleared = await wait_for_challenge_clear(
+            self.page, timeout_ms=self.challenge_pause_ms,
+        )
+        if not cleared:
+            raise RuntimeError(
+                f"{challenge} was still on screen after waiting "
+                f"{self.challenge_pause_ms // 1000}s for it to be solved. "
+                f"Re-run and click the verification widget in time, or use "
+                f"a different starting URL that doesn't trigger one."
+            )
+        await self._screenshot(f"challenge_{stage}_cleared")
 
     async def close(self) -> None:
         """Tear down browser. Safe to call multiple times.
